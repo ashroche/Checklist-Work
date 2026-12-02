@@ -100,9 +100,10 @@ body {
 .btn-connect:hover { background: #27500A; }
 .btn-connect:disabled { opacity: 0.5; cursor: default; }
 
+/* At most two buckets per row: each column is at least half the row wide */
 .grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(var(--col-min, 250px), 100%), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(max(var(--col-min, 250px), calc(50% - 7px)), 100%), 1fr));
   gap: 14px; align-items: start;
 }
 
@@ -138,6 +139,24 @@ body {
 .section-bucket { background: #f4f4f4; border-radius: 0 0 9px 9px; min-height: 60px; flex: 1; }
 
 .section-bucket .section-label { color: #9a9a9a; }
+
+/* Notes: free-form square-bullet lines above today, in a soft yellow */
+.section-notes { background: #fff6d6; border-bottom: 1px solid #efe2b3; padding-bottom: 10px; flex-shrink: 0; }
+.section-notes .section-label { color: #a07d1c; }
+.notes-list {
+  padding: 0 16px; max-height: 320px; overflow-y: auto; cursor: text; min-height: 28px;
+  scrollbar-width: thin; scrollbar-color: #e6d69c transparent;
+}
+.note-line {
+  position: relative; padding: 3px 0 3px 16px; font-size: 13.5px; line-height: 1.4;
+  color: #1a1a1a; outline: none; min-height: calc(1.4em + 6px);
+  white-space: pre-wrap; overflow-wrap: anywhere; cursor: text;
+}
+.note-line::before {
+  content: ""; position: absolute; left: 1px; top: calc(3px + 0.7em - 3px);
+  width: 6px; height: 6px; background: #a07d1c; border-radius: 1px;
+}
+.note-line.ph:empty::after { content: attr(data-ph); color: #c8b67c; }
 .section-label {
   padding: 14px 16px 8px; font-size: 10px; font-weight: 600; color: #bbb;
   letter-spacing: 0.08em; text-transform: uppercase; flex-shrink: 0;
@@ -318,6 +337,7 @@ let items = {
 };
 let doneState = {};
 let catNames = {};
+let notes = {};   // per column: array of note lines
 let bgState = null;
 let inputVals = {};
 let cfg = { key: "", binId: "" };
@@ -361,7 +381,7 @@ function loadCfg() {
 }
 
 // ---- JSONBin ----
-function getPayload() { return { cats, items, done: doneState, catNames, bg: bgState }; }
+function getPayload() { return { cats, items, done: doneState, catNames, notes, bg: bgState }; }
 
 function loadPayload(record) {
   if (record.cats && record.items) {
@@ -380,6 +400,14 @@ function loadPayload(record) {
     doneState = {};
   }
   catNames = (record.catNames && typeof record.catNames === "object") ? record.catNames : {};
+  notes = {};
+  if (record.notes && typeof record.notes === "object" && !Array.isArray(record.notes)) {
+    Object.keys(record.notes).forEach(c => {
+      const n = record.notes[c];
+      if (Array.isArray(n)) notes[c] = n.map(x => String(x == null ? "" : x).replace(/\r?\n/g, " "));
+      else if (typeof n === "string") notes[c] = n.split(/\r?\n/);
+    });
+  }
   if ("bg" in record) { bgState = record.bg || null; storeBgLocal(); applyBg(); }
   normalise();
 }
@@ -521,6 +549,7 @@ function renameCategory(oldId, newName) {
   doneState = newDone;
   catNames[newId] = trimmed;
   delete catNames[oldId];
+  if (notes[oldId]) { notes[newId] = notes[oldId]; delete notes[oldId]; }
   delete lastCheck[oldId];
   scheduleSave(); render();
 }
@@ -534,10 +563,11 @@ function deleteCategory(cat) {
   if (idx === -1) return;
   const done = {};
   Object.keys(doneState).forEach(k => { if (k.startsWith(cat + "::")) { done[k] = doneState[k]; delete doneState[k]; } });
-  pushUndo({ type: "cat", cat, idx, data: items[cat], name: catNames[cat], done });
+  pushUndo({ type: "cat", cat, idx, data: items[cat], name: catNames[cat], done, notes: notes[cat] });
   cats.splice(idx, 1);
   delete items[cat];
   delete catNames[cat];
+  delete notes[cat];
   delete lastCheck[cat];
   scheduleSave(); render();
 }
@@ -576,6 +606,7 @@ function undoDelete() {
     cats.splice(Math.min(u.idx, cats.length), 0, u.cat);
     items[u.cat] = u.data;
     if (u.name) catNames[u.cat] = u.name;
+    if (u.notes) notes[u.cat] = u.notes;
     Object.assign(doneState, u.done);
   } else {
     if (!items[u.cat]) return undoDelete(); // its category was deleted since; skip
@@ -957,6 +988,126 @@ function makeItemRow(cat, sec, item, idx) {
   return row;
 }
 
+// ---- Notes (free-form square-bullet lines, one list per column) ----
+// Typing saves without re-rendering, so the caret is never lost. Enter starts a
+// new bullet, Backspace at the start of a bullet joins it to the one above.
+function noteLines(cat) {
+  if (!Array.isArray(notes[cat]) || !notes[cat].length) notes[cat] = [""];
+  return notes[cat];
+}
+
+function caretRange(el) {
+  const s = window.getSelection();
+  if (!s.rangeCount || !el.contains(s.anchorNode)) { const n = el.textContent.length; return [n, n]; }
+  const r = s.getRangeAt(0), pre = document.createRange();
+  pre.selectNodeContents(el); pre.setEnd(r.startContainer, r.startOffset);
+  const start = pre.toString().length;
+  pre.setEnd(r.endContainer, r.endOffset);
+  return [start, pre.toString().length];
+}
+
+function placeCaret(el, off) {
+  el.focus();
+  const r = document.createRange(), t = el.firstChild;
+  if (t && t.nodeType === 3) r.setStart(t, Math.max(0, Math.min(off, t.length)));
+  else r.setStart(el, 0);
+  r.collapse(true);
+  const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+}
+
+function cleanNoteText(t) { return t.replace(/^\s*(?:[-*•▪■●]\s+)/, ""); }
+
+function makeNotesSection(cat) {
+  const section = document.createElement("div"); section.className = "section-notes";
+  const lbl = document.createElement("div"); lbl.className = "section-label";
+  const lblText = document.createElement("span"); lblText.textContent = "notes";
+  lbl.appendChild(lblText); section.appendChild(lbl);
+  const list = document.createElement("div"); list.className = "notes-list";
+  list.dataset.cat = cat;
+  // Clicking empty space in the notes area goes to the end of the last bullet
+  list.addEventListener("mousedown", e => {
+    if (e.target !== list) return;
+    e.preventDefault();
+    const last = list.lastElementChild; if (last) placeCaret(last, last.textContent.length);
+  });
+  section.appendChild(list);
+  drawNotes(cat, list);
+  return section;
+}
+
+function drawNotes(cat, list, focusIdx, focusOff) {
+  list.innerHTML = "";
+  const lines = noteLines(cat);
+  lines.forEach((text, i) => list.appendChild(makeNoteLine(cat, list, i, text, lines.length === 1)));
+  if (focusIdx != null) {
+    const el = list.children[Math.max(0, Math.min(focusIdx, list.children.length - 1))];
+    if (el) { placeCaret(el, focusOff); el.scrollIntoView({ block: "nearest" }); }
+  }
+}
+
+function makeNoteLine(cat, list, i, text, only) {
+  const el = document.createElement("div");
+  el.className = "note-line" + (only ? " ph" : "");
+  el.setAttribute("data-ph", "type a note...");
+  el.setAttribute("contenteditable", "plaintext-only");
+  if (el.contentEditable !== "plaintext-only") el.setAttribute("contenteditable", "true");
+  el.spellcheck = true;
+  el.textContent = text;
+  const lines = () => noteLines(cat);
+  const redraw = (fi, fo) => { scheduleSave(); drawNotes(cat, list, fi, fo); };
+  const split = () => {
+    const [a, b] = caretRange(el), t = el.textContent;
+    lines().splice(i, 1, t.slice(0, a), t.slice(b));
+    redraw(i + 1, 0);
+  };
+  const insertText = txt => {
+    const parts = txt.replace(/\r\n?/g, "\n").split("\n");
+    const [a, b] = caretRange(el), t = el.textContent;
+    const before = t.slice(0, a), after = t.slice(b);
+    if (parts.length === 1) { lines()[i] = before + parts[0] + after; redraw(i, a + parts[0].length); return; }
+    const out = parts.map((p, k) => k === 0 && before ? p : cleanNoteText(p));
+    out[0] = before + out[0];
+    const lastLen = out[out.length - 1].length;
+    out[out.length - 1] += after;
+    lines().splice(i, 1, ...out);
+    redraw(i + out.length - 1, lastLen);
+  };
+  el.addEventListener("input", () => {
+    const t = el.textContent;
+    if (t.includes("\n")) { lines()[i] = ""; el.textContent = ""; insertText(t); return; }
+    lines()[i] = t;
+    el.classList.toggle("ph", lines().length === 1);
+    scheduleSave();
+  });
+  el.addEventListener("beforeinput", e => {
+    if (e.inputType === "insertParagraph" || e.inputType === "insertLineBreak") { e.preventDefault(); split(); }
+  });
+  el.addEventListener("keydown", e => {
+    const [a, b] = caretRange(el), len = el.textContent.length, n = lines().length;
+    if (e.key === "Enter") { e.preventDefault(); split(); }
+    else if (e.key === "Backspace" && a === 0 && b === 0 && i > 0) {
+      e.preventDefault();
+      const prev = lines()[i - 1];
+      lines().splice(i - 1, 2, prev + el.textContent);
+      redraw(i - 1, prev.length);
+    } else if (e.key === "Delete" && a === len && b === len && i < n - 1) {
+      e.preventDefault();
+      lines().splice(i, 2, el.textContent + lines()[i + 1]);
+      redraw(i, len);
+    } else if (e.key === "ArrowUp" && a === 0 && b === 0 && i > 0) {
+      e.preventDefault(); const p = list.children[i - 1]; placeCaret(p, p.textContent.length);
+    } else if (e.key === "ArrowDown" && a === len && b === len && i < n - 1) {
+      e.preventDefault(); placeCaret(list.children[i + 1], 0);
+    } else if (e.key === "Escape") { el.blur(); }
+  });
+  el.addEventListener("paste", e => {
+    e.preventDefault();
+    insertText((e.clipboardData || window.clipboardData).getData("text/plain") || "");
+  });
+  el.addEventListener("drop", e => e.preventDefault());
+  return el;
+}
+
 // ---- FLIP animation ----
 function capturePositions() {
   const map = new Map();
@@ -1044,6 +1195,8 @@ function renderDOM() {
     colActions.appendChild(delColBtn);
     hdr.appendChild(colActions);
     col.appendChild(hdr);
+
+    col.appendChild(makeNotesSection(cat));
 
     ["today", "bucket"].forEach(sec => {
       const section = document.createElement("div"); section.className = "section section-" + sec;
